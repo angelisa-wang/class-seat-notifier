@@ -45,7 +45,7 @@ HEADERS = {
 # retry it and skip responses that contradict the search index.
 DETAIL_ATTEMPTS = 20
 # A class must look open this many checks in a row before we text you.
-CONFIRMATIONS_NEEDED = 2
+CONFIRMATIONS_NEEDED = 1
 
 
 def log(msg):
@@ -124,6 +124,10 @@ def get_detail(hit):
             continue
         # Glitched responses report 0 enrolled even though the search index says otherwise.
         glitched = d.get("sectionTotalEnrollment") == 0 and hit.get("enrlTot", 0) > 0
+        # A combined total can never be smaller than one of its own sections.
+        for g in d.get("combinedSections") or []:
+            if any(s.get("cmbndclassEnrlTot", 0) > g.get("combinedEnrlTot", 0) for s in g.get("sections", [])):
+                glitched = True
         if not glitched:
             return d
         time.sleep(1)
