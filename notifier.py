@@ -2,7 +2,7 @@
 """Stanford Navigator class seat notifier.
 
 Checks classes on navigator.stanford.edu and texts you (via T-Mobile's
-email-to-SMS gateway) when seats open up.
+email-to-SMS gateway) whenever open seats or the waitlist change.
 
 Seat rule:
   - Class with one code (e.g. EE 108): open seats = section capacity - enrolled
@@ -44,8 +44,6 @@ HEADERS = {
 # The per-class endpoint often returns a glitched all-zero response, so we
 # retry it and skip responses that contradict the search index.
 DETAIL_ATTEMPTS = 20
-# A class must look open this many checks in a row before we text you.
-CONFIRMATIONS_NEEDED = 1
 
 
 def log(msg):
@@ -146,7 +144,8 @@ def seat_status(hit, state):
         if groups:
             g = groups[0]
             codes = [f"{s['cmbndclassSubject']} {s['cmbndclassCatalogNbr']}" for s in g.get("sections", [])]
-            combined = {"cap": g["combinedEnrlCap"], "tot": g["combinedEnrlTot"], "codes": codes}
+            combined = {"cap": g["combinedEnrlCap"], "tot": g["combinedEnrlTot"],
+                        "wait_cap": g["combinedWaitCap"], "wait_tot": g["combinedWaitTot"], "codes": codes}
         known[class_id] = combined is not None
     elif known.get(class_id, True):
         # No trustworthy detail this round, and the class is (or might be) combined:
@@ -157,11 +156,13 @@ def seat_status(hit, state):
         return {
             "open": max(combined["cap"] - combined["tot"], 0),
             "cap": combined["cap"], "tot": combined["tot"],
+            "wait_tot": combined["wait_tot"], "wait_cap": combined["wait_cap"],
             "desc": f"combined {' + '.join(combined['codes'])}",
         }
     return {
         "open": max(hit["enrlCap"] - hit["enrlTot"], 0),
         "cap": hit["enrlCap"], "tot": hit["enrlTot"],
+        "wait_tot": hit["waitTot"], "wait_cap": hit["waitCap"],
         "desc": "single code",
     }
 
@@ -198,25 +199,36 @@ def check_all(config, env, state, notify=True):
             if st is None:
                 log(f"{label}: couldn't get reliable data this round, will retry")
                 continue
-            log(f"{label}: {st['tot']}/{st['cap']} enrolled, {st['open']} open seats [{st['desc']}]")
+            log(f"{label}: {st['tot']}/{st['cap']} enrolled, {st['open']} open seats, "
+                f"waitlist {st['wait_tot']}/{st['wait_cap']} [{st['desc']}]")
 
+            # Text whenever open seats or the waitlist changes since the last check.
             class_id = f"{hit['strm']}-{hit['classNbr']}"
-            streaks = state.setdefault("open_streak", {})
-            notified = state.setdefault("notified", {})
-            if st["open"] > 0:
-                streaks[class_id] = streaks.get(class_id, 0) + 1
-                if notify and streaks[class_id] >= CONFIRMATIONS_NEEDED and not notified.get(class_id):
-                    text = (f"{hit['courseCode']} has {st['open']} open seat(s) "
-                            f"({st['tot']}/{st['cap']}) for {term}. navigator.stanford.edu")
-                    try:
-                        send_sms(env, text)
-                        notified[class_id] = True
-                        log(f"  -> texted: {text}")
-                    except Exception as e:
-                        log(f"  -> FAILED to send text: {e}")
+            last = state.setdefault("last", {})
+            prev = last.get(class_id)
+            now = {"open": st["open"], "wait_tot": st["wait_tot"]}
+            if prev == now:
+                continue
+            if prev is None:
+                text = (f"Now watching {hit['courseCode']}: {st['open']} open ({st['tot']}/{st['cap']}), "
+                        f"waitlist {st['wait_tot']}/{st['wait_cap']}")
             else:
-                streaks[class_id] = 0
-                notified[class_id] = False  # re-arm so we alert again if it reopens
+                parts = []
+                if prev["open"] != now["open"]:
+                    parts.append(f"open seats {prev['open']}->{now['open']} ({st['tot']}/{st['cap']})")
+                if prev["wait_tot"] != now["wait_tot"]:
+                    parts.append(f"waitlist {prev['wait_tot']}->{now['wait_tot']} (of {st['wait_cap']})")
+                text = f"{hit['courseCode']}: " + ", ".join(parts)
+            if not notify:
+                last[class_id] = now
+                continue
+            try:
+                send_sms(env, text)
+                last[class_id] = now
+                log(f"  -> texted: {text}")
+            except Exception as e:
+                # Leave the old value so we retry this text on the next check.
+                log(f"  -> FAILED to send text: {e}")
     save_json(STATE_PATH, state)
 
 
