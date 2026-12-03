@@ -132,32 +132,58 @@ def get_detail(hit):
     return None
 
 
-def seat_status(hit, state):
-    """Return a dict describing open seats for one section, or None if unknown this round."""
+def find_by_class_nbrs(key, strm, class_nbrs):
+    """Look up specific sections in the search index by class number."""
+    nbrs = " OR ".join(f"classNbr={n}" for n in class_nbrs)
+    res = http_json(ALGOLIA_URL, {
+        "filters": f"strm:{strm} AND ({nbrs})",
+        "hitsPerPage": 50,
+    }, extra_headers={"X-Algolia-Application-Id": ALGOLIA_APP_ID, "X-Algolia-API-Key": key})
+    return {h["classNbr"]: h for h in res.get("hits", [])}
+
+
+def seat_status(hit, state, key):
+    """Return a dict describing open seats for one section, or None if unknown this round.
+
+    The detail endpoint tells us which codes are combined and their shared capacity,
+    but its enrollment counts lag behind the page. So enrollment and waitlist
+    counts always come from the search index (what the page shows).
+    """
     class_id = f"{hit['strm']}-{hit['classNbr']}"
-    known = state.setdefault("combined", {})
+    groups = state.setdefault("combined", {})
     detail = get_detail(hit)
 
-    combined = None
     if detail is not None:
-        groups = detail.get("combinedSections") or []
-        if groups:
-            g = groups[0]
-            codes = [f"{s['cmbndclassSubject']} {s['cmbndclassCatalogNbr']}" for s in g.get("sections", [])]
-            combined = {"cap": g["combinedEnrlCap"], "tot": g["combinedEnrlTot"],
-                        "wait_cap": g["combinedWaitCap"], "wait_tot": g["combinedWaitTot"], "codes": codes}
-        known[class_id] = combined is not None
-    elif known.get(class_id, True):
-        # No trustworthy detail this round, and the class is (or might be) combined:
-        # we can't compute the combined total, so skip rather than guess.
-        return None
+        cs = detail.get("combinedSections") or []
+        if cs:
+            g = cs[0]
+            groups[class_id] = {
+                "class_nbrs": [s["cmbndclassClassNbr"] for s in g.get("sections", [])],
+                "codes": [f"{s['cmbndclassSubject']} {s['cmbndclassCatalogNbr']}" for s in g.get("sections", [])],
+                "cap": g["combinedEnrlCap"],
+                "wait_cap": g["combinedWaitCap"],
+            }
+        else:
+            groups[class_id] = None  # single code
 
-    if combined:
+    # dict = combined, None = single code, missing (or old True/False format) = unknown
+    group = groups.get(class_id, "unknown")
+    if group == "unknown" or group is True:
+        # Never got a trustworthy detail for this class, so we don't know if it's
+        # combined. Skip rather than guess.
+        return None
+    if isinstance(group, dict):
+        parts = find_by_class_nbrs(key, hit["strm"], group["class_nbrs"])
+        if len(parts) != len(group["class_nbrs"]):
+            return None  # a combined code is missing from the index this round
+        tot = sum(p["enrlTot"] for p in parts.values())
+        wait_tot = sum(p["waitTot"] for p in parts.values())
         return {
-            "open": max(combined["cap"] - combined["tot"], 0),
-            "cap": combined["cap"], "tot": combined["tot"],
-            "wait_tot": combined["wait_tot"], "wait_cap": combined["wait_cap"],
-            "desc": f"combined {' + '.join(combined['codes'])}",
+            "open": max(group["cap"] - tot, 0),
+            "cap": group["cap"], "tot": tot,
+            "wait_tot": wait_tot, "wait_cap": group["wait_cap"],
+            "desc": "combined " + " + ".join(
+                f"{p['courseCode']} {p['enrlTot']}/{p['enrlCap']}" for p in parts.values()),
         }
     return {
         "open": max(hit["enrlCap"] - hit["enrlTot"], 0),
@@ -195,7 +221,7 @@ def check_all(config, env, state, notify=True):
             continue
         for hit in hits:
             label = f"{hit['courseCode']} sec {hit['classSection']} (#{hit['classNbr']})"
-            st = seat_status(hit, state)
+            st = seat_status(hit, state, key)
             if st is None:
                 log(f"{label}: couldn't get reliable data this round, will retry")
                 continue
