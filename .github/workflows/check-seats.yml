@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/5 * * * *"  # every 5 minutes (GitHub may run it a bit late)
   workflow_dispatch:        # lets you run it manually from the Actions tab
+    inputs:
+      test_sms:
+        description: "Send a test text instead of checking seats"
+        type: boolean
+        default: false
 
 concurrency:
   group: check-seats
@@ -33,7 +38,7 @@ jobs:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SMS_TO: ${{ secrets.SMS_TO }}
-        run: python notifier.py --check
+        run: python notifier.py ${{ inputs.test_sms && '--test-sms' || '--check' }}
 
       - name: Save state
         if: always()
