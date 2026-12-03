@@ -26,6 +26,7 @@ import time
 import urllib.request
 from datetime import datetime
 from email.mime.text import MIMEText
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -199,11 +200,11 @@ def seat_status(hit, state, key):
 
 # ---------- notifications ----------
 
-def send_ntfy(env, message):
+def send_ntfy(env, message, title="Class seat alert", priority="high"):
     req = urllib.request.Request(
         f"https://ntfy.sh/{env['NTFY_TOPIC']}",
         data=message.encode(),
-        headers={"Title": "Class seat alert", "Priority": "high", "Tags": "school",
+        headers={"Title": title, "Priority": priority, "Tags": "school",
                  "Click": NAVIGATOR},
         method="POST",
     )
@@ -211,7 +212,7 @@ def send_ntfy(env, message):
         resp.read()
 
 
-def notify(env, message):
+def send_alert(env, message):
     """Send to every configured channel. Raises only if all of them failed."""
     channels = []
     if env.get("NTFY_TOPIC"):
@@ -244,23 +245,29 @@ def send_sms(env, message):
 def check_all(config, env, state, notify=True):
     key = get_search_key()
     term = config["term"]
+    summary = []  # one short line per class, for the heartbeat message
     for course in config["classes"]:
         try:
             hits = find_sections(key, course, term)
         except Exception as e:
             log(f"{course}: search failed: {e}")
+            summary.append(f"{course}: search failed")
             continue
         if not hits:
             log(f"{course}: not found for {term}")
+            summary.append(f"{course}: not found")
             continue
         for hit in hits:
             label = f"{hit['courseCode']} sec {hit['classSection']} (#{hit['classNbr']})"
             st = seat_status(hit, state, key)
             if st is None:
                 log(f"{label}: couldn't get reliable data this round, will retry")
+                summary.append(f"{hit['courseCode']}: no data")
                 continue
             log(f"{label}: {st['tot']}/{st['cap']} enrolled, {st['open']} open seats, "
                 f"waitlist {st['wait_tot']}/{st['wait_cap']} [{st['desc']}]")
+            summary.append(f"{hit['courseCode']}: {st['open']} open ({st['tot']}/{st['cap']}), "
+                           f"wl {st['wait_tot']}/{st['wait_cap']}")
 
             # Text whenever open seats or the waitlist changes since the last check.
             class_id = f"{hit['strm']}-{hit['classNbr']}"
@@ -283,13 +290,22 @@ def check_all(config, env, state, notify=True):
                 last[class_id] = now
                 continue
             try:
-                notify(env, text)
+                send_alert(env, text)
                 last[class_id] = now
                 log(f"  -> texted: {text}")
             except Exception as e:
                 # Leave the old value so we retry this text on the next check.
                 log(f"  -> FAILED to send text: {e}")
     save_json(STATE_PATH, state)
+
+    # Optional "I'm alive" message after every check. ntfy only: at one check every
+    # 2 minutes this would blow past Gmail's daily sending limit.
+    if notify and config.get("heartbeat") and env.get("NTFY_TOPIC"):
+        when = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%-I:%M %p")
+        try:
+            send_ntfy(env, f"Checked at {when}\n" + "\n".join(summary), title="Check ran", priority="low")
+        except Exception as e:
+            log(f"  heartbeat failed: {e}")
 
 
 def main():
@@ -309,7 +325,7 @@ def main():
     if not env.get("NTFY_TOPIC") and not env.get("SMS_TO"):
         sys.exit(f"Set NTFY_TOPIC and/or the Gmail + SMS_TO settings in {ENV_PATH}")
     if "--test-sms" in sys.argv:
-        notify(env, "Test from your Stanford class notifier. Notifications are working!")
+        send_alert(env, "Test from your Stanford class notifier. Notifications are working!")
         log("Test notification sent")
         return
     if "--check" in sys.argv:
