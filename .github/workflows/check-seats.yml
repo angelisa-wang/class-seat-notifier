@@ -1,48 +1,85 @@
 name: Check class seats
 
+# Each run watches for ~5h40m (checking every `check_interval_minutes`),
+# then starts the next run itself. The schedule is only a backup that restarts
+# the chain if it ever breaks; it exits right away if a watcher is already running.
+
 on:
   schedule:
-    - cron: "*/5 * * * *"  # every 5 minutes (GitHub may run it a bit late)
+    - cron: "*/30 * * * *"
   workflow_dispatch:        # lets you run it manually from the Actions tab
     inputs:
       test_sms:
         description: "Send a test text instead of checking seats"
         type: boolean
         default: false
+      chained:
+        description: "(internal) started by the previous watcher"
+        type: boolean
+        default: false
 
-concurrency:
-  group: check-seats
-  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write  # to start the next run
 
 jobs:
-  check:
+  watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Skip if a watcher is already running
+        id: guard
+        if: ${{ !inputs.chained && !inputs.test_sms }}
+        run: |
+          others=$(gh run list -R "$GITHUB_REPOSITORY" -w check-seats.yml -s in_progress \
+            --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")
+          if [ "$others" -gt 0 ]; then
+            echo "Another watcher is already running; exiting."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
-      # state.json remembers what we've already texted about, so you don't get repeats
+      # state.json remembers the last numbers we texted you, so you only hear about changes
       - name: Restore state
+        if: steps.guard.outputs.skip != 'true'
         uses: actions/cache/restore@v4
         with:
           path: state.json
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Check seats
+      - name: Send test text
+        if: inputs.test_sms
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SMS_TO: ${{ secrets.SMS_TO }}
-        run: python notifier.py ${{ inputs.test_sms && '--test-sms' || '--check' }}
+        run: python notifier.py --test-sms
+
+      - name: Watch seats
+        if: steps.guard.outputs.skip != 'true' && !inputs.test_sms
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SMS_TO: ${{ secrets.SMS_TO }}
+        run: python -u notifier.py --watch-for 340
 
       - name: Save state
-        if: always()
+        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms
         uses: actions/cache/save@v4
         with:
           path: state.json
           key: state-${{ github.run_id }}
+
+      - name: Start the next watcher
+        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms && !cancelled()
+        run: gh workflow run check-seats.yml -R "$GITHUB_REPOSITORY" --ref main -f chained=true

@@ -10,11 +10,12 @@ Seat rule:
     open seats = combined capacity - combined enrolled
 
 Usage:
-  python3 notifier.py            # check forever, every `check_interval_minutes`
-  python3 notifier.py --once     # check once and print results (no texts)
-  python3 notifier.py --once EE180  # spot-check any class
-  python3 notifier.py --check    # check once and text if a seat opened (used by GitHub Actions)
-  python3 notifier.py --test-sms # send a test text and exit
+  python3 notifier.py                 # watch forever, every `check_interval_minutes`
+  python3 notifier.py --watch-for 340 # watch for 340 minutes (used by GitHub Actions)
+  python3 notifier.py --once          # check once and print results (no texts)
+  python3 notifier.py --once EE180    # spot-check any class
+  python3 notifier.py --check         # check once and text about any changes
+  python3 notifier.py --test-sms      # send a test text and exit
 """
 
 import json
@@ -44,6 +45,7 @@ HEADERS = {
 # The per-class endpoint often returns a glitched all-zero response, so we
 # retry it and skip responses that contradict the search index.
 DETAIL_ATTEMPTS = 20
+GROUP_REFRESH_SECONDS = 60 * 60
 
 
 def log(msg):
@@ -150,29 +152,30 @@ def seat_status(hit, state, key):
     counts always come from the search index (what the page shows).
     """
     class_id = f"{hit['strm']}-{hit['classNbr']}"
-    groups = state.setdefault("combined", {})
-    detail = get_detail(hit)
+    groups = state.setdefault("groups", {})
+    cached = groups.get(class_id)
 
-    if detail is not None:
-        cs = detail.get("combinedSections") or []
-        if cs:
-            g = cs[0]
-            groups[class_id] = {
-                "class_nbrs": [s["cmbndclassClassNbr"] for s in g.get("sections", [])],
-                "codes": [f"{s['cmbndclassSubject']} {s['cmbndclassCatalogNbr']}" for s in g.get("sections", [])],
-                "cap": g["combinedEnrlCap"],
-                "wait_cap": g["combinedWaitCap"],
-            }
-        else:
-            groups[class_id] = None  # single code
-
-    # dict = combined, None = single code, missing (or old True/False format) = unknown
-    group = groups.get(class_id, "unknown")
-    if group == "unknown" or group is True:
+    # Which codes are combined rarely changes, so only re-check it about once an hour.
+    if cached is None or time.time() - cached["checked_at"] > GROUP_REFRESH_SECONDS:
+        detail = get_detail(hit)
+        if detail is not None:
+            cs = detail.get("combinedSections") or []
+            group = None  # single code
+            if cs:
+                g = cs[0]
+                group = {
+                    "class_nbrs": [s["cmbndclassClassNbr"] for s in g.get("sections", [])],
+                    "cap": g["combinedEnrlCap"],
+                    "wait_cap": g["combinedWaitCap"],
+                }
+            cached = groups[class_id] = {"group": group, "checked_at": time.time()}
+    if cached is None:
         # Never got a trustworthy detail for this class, so we don't know if it's
         # combined. Skip rather than guess.
         return None
-    if isinstance(group, dict):
+
+    group = cached["group"]
+    if group:
         parts = find_by_class_nbrs(key, hit["strm"], group["class_nbrs"])
         if len(parts) != len(group["class_nbrs"]):
             return None  # a combined code is missing from the index this round
@@ -280,18 +283,25 @@ def main():
         log(f"Test text sent to {env['SMS_TO']}")
         return
     if "--check" in sys.argv:
-        # One check that can send texts (used by the GitHub Actions schedule)
+        # One check that can send texts
         check_all(config, env, state)
         return
 
-    interval = max(float(config.get("check_interval_minutes", 5)), 1) * 60
+    # --watch-for MINUTES stops after that long (GitHub Actions jobs max out at 6 hours);
+    # without it, watch forever.
+    stop_at = None
+    if "--watch-for" in sys.argv:
+        stop_at = time.time() + float(sys.argv[sys.argv.index("--watch-for") + 1]) * 60
+
+    interval = max(float(config.get("check_interval_minutes", 2)), 1) * 60
     log(f"Watching {', '.join(config['classes'])} for {config['term']} every {interval / 60:g} min")
-    while True:
+    while stop_at is None or time.time() < stop_at:
         try:
             check_all(config, env, state)
         except Exception as e:
             log(f"check failed: {e}")
         time.sleep(interval)
+    log("Watch period over")
 
 
 if __name__ == "__main__":
