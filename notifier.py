@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stanford Navigator class seat notifier.
 
-Checks classes on navigator.stanford.edu and texts you (via T-Mobile's
-email-to-SMS gateway) whenever open seats or the waitlist change.
+Checks classes on navigator.stanford.edu and notifies you (ntfy push +
+T-Mobile email-to-SMS) whenever open seats or the waitlist change.
 
 Seat rule:
   - Class with one code (e.g. EE 108): open seats = section capacity - enrolled
@@ -63,7 +63,8 @@ def http_json(url, data=None, extra_headers=None, method=None):
 def load_env(path):
     """Read private settings from environment variables (GitHub secrets),
     falling back to KEY=value lines in a local .env file."""
-    env = {k: os.environ[k] for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO") if os.environ.get(k)}
+    env = {k: os.environ[k] for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO", "NTFY_TOPIC")
+           if os.environ.get(k)}
     try:
         with open(path) as f:
             for line in f:
@@ -198,6 +199,36 @@ def seat_status(hit, state, key):
 
 # ---------- notifications ----------
 
+def send_ntfy(env, message):
+    req = urllib.request.Request(
+        f"https://ntfy.sh/{env['NTFY_TOPIC']}",
+        data=message.encode(),
+        headers={"Title": "Class seat alert", "Priority": "high", "Tags": "school",
+                 "Click": NAVIGATOR},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        resp.read()
+
+
+def notify(env, message):
+    """Send to every configured channel. Raises only if all of them failed."""
+    channels = []
+    if env.get("NTFY_TOPIC"):
+        channels.append(("ntfy", send_ntfy))
+    if all(env.get(k) for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO")):
+        channels.append(("sms", send_sms))
+    errors = []
+    for name, send in channels:
+        try:
+            send(env, message)
+        except Exception as e:
+            errors.append(f"{name}: {e}")
+            log(f"  {name} failed: {e}")
+    if len(errors) == len(channels):
+        raise RuntimeError("; ".join(errors) or "no notification channel configured")
+
+
 def send_sms(env, message):
     msg = MIMEText(message)
     msg["From"] = env["GMAIL_ADDRESS"]
@@ -252,7 +283,7 @@ def check_all(config, env, state, notify=True):
                 last[class_id] = now
                 continue
             try:
-                send_sms(env, text)
+                notify(env, text)
                 last[class_id] = now
                 log(f"  -> texted: {text}")
             except Exception as e:
@@ -275,12 +306,11 @@ def main():
             config = {**config, "classes": extra}
         check_all(config, env, state, notify=False)
         return
-    missing = [k for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO") if not env.get(k)]
-    if missing:
-        sys.exit(f"Fill in {', '.join(missing)} in {ENV_PATH}")
+    if not env.get("NTFY_TOPIC") and not env.get("SMS_TO"):
+        sys.exit(f"Set NTFY_TOPIC and/or the Gmail + SMS_TO settings in {ENV_PATH}")
     if "--test-sms" in sys.argv:
-        send_sms(env, "Test from your Stanford class notifier. Texts are working!")
-        log(f"Test text sent to {env['SMS_TO']}")
+        notify(env, "Test from your Stanford class notifier. Notifications are working!")
+        log("Test notification sent")
         return
     if "--check" in sys.argv:
         # One check that can send texts
