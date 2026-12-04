@@ -1,6 +1,7 @@
 {
   "term": "Winter 2027",
-  "classes": ["EE108", "EE117", "EE180", "CS109"],
+  "classes": ["EE180", "EE108", "EE117", "EE46", "EE134"],
   "check_interval_minutes": 2,
-  "heartbeat": false
+  "heartbeat": false,
+  "daily_email_hour": 8
 }

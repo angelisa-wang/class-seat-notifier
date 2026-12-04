@@ -2,7 +2,8 @@
 """Stanford Navigator class seat notifier.
 
 Checks classes on navigator.stanford.edu and notifies you (ntfy push +
-T-Mobile email-to-SMS) whenever open seats or the waitlist change.
+T-Mobile email-to-SMS) whenever enrollment, capacity, or the waitlist
+changes, and emails you a daily summary of every class.
 
 Seat rule:
   - Class with one code (e.g. EE 108): open seats = section capacity - enrolled
@@ -16,6 +17,7 @@ Usage:
   python3 notifier.py --once EE180    # spot-check any class
   python3 notifier.py --check         # check once and text about any changes
   python3 notifier.py --test-sms      # send a test text and exit
+  python3 notifier.py --daily         # check once and email the daily summary now
 """
 
 import json
@@ -47,6 +49,11 @@ HEADERS = {
 # retry it and skip responses that contradict the search index.
 DETAIL_ATTEMPTS = 20
 GROUP_REFRESH_SECONDS = 60 * 60
+PACIFIC = ZoneInfo("America/Los_Angeles")
+
+# Numbers we alert on when they change, with how they're named in the alert.
+TRACKED = {"tot": "enrolled", "cap": "capacity", "open": "open seats",
+           "wait_tot": "waitlist", "wait_cap": "waitlist cap"}
 
 
 def log(msg):
@@ -64,7 +71,7 @@ def http_json(url, data=None, extra_headers=None, method=None):
 def load_env(path):
     """Read private settings from environment variables (GitHub secrets),
     falling back to KEY=value lines in a local .env file."""
-    env = {k: os.environ[k] for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO", "NTFY_TOPIC")
+    env = {k: os.environ[k] for k in ("GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "SMS_TO", "NTFY_TOPIC", "EMAIL_TO")
            if os.environ.get(k)}
     try:
         with open(path) as f:
@@ -231,10 +238,14 @@ def send_alert(env, message):
 
 
 def send_sms(env, message):
-    msg = MIMEText(message)
+    send_email(env, env["SMS_TO"], "Class seat", message)
+
+
+def send_email(env, to, subject, body):
+    msg = MIMEText(body)
     msg["From"] = env["GMAIL_ADDRESS"]
-    msg["To"] = env["SMS_TO"]
-    msg["Subject"] = "Class seat"
+    msg["To"] = to
+    msg["Subject"] = subject
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
         s.login(env["GMAIL_ADDRESS"], env["GMAIL_APP_PASSWORD"].replace(" ", ""))
         s.send_message(msg)
@@ -245,6 +256,7 @@ def send_sms(env, message):
 def check_all(config, env, state, notify=True):
     key = get_search_key()
     term = config["term"]
+    stats = []  # every class's numbers this round, for the daily email
     summary = []  # one short line per class, for the heartbeat message
     for course in config["classes"]:
         try:
@@ -269,23 +281,25 @@ def check_all(config, env, state, notify=True):
             summary.append(f"{hit['courseCode']}: {st['open']} open ({st['tot']}/{st['cap']}), "
                            f"wl {st['wait_tot']}/{st['wait_cap']}")
 
-            # Text whenever open seats or the waitlist changes since the last check.
             class_id = f"{hit['strm']}-{hit['classNbr']}"
+            stats.append({"code": hit["courseCode"], "id": class_id, **st})
+
+            # Alert whenever any of the tracked numbers changes since the last check.
             last = state.setdefault("last", {})
             prev = last.get(class_id)
-            now = {"open": st["open"], "wait_tot": st["wait_tot"]}
-            if prev == now:
+            now = {k: st[k] for k in TRACKED}
+            # Stats added after a class was first seen are recorded silently.
+            changed = [k for k in TRACKED if prev and k in prev and prev[k] != now[k]]
+            if prev is not None and not changed:
+                last[class_id] = now
                 continue
             if prev is None:
-                text = (f"Now watching {hit['courseCode']}: {st['open']} open ({st['tot']}/{st['cap']}), "
-                        f"waitlist {st['wait_tot']}/{st['wait_cap']}")
+                text = (f"Now watching {hit['courseCode']}: {st['tot']}/{st['cap']} enrolled, "
+                        f"{st['open']} open, waitlist {st['wait_tot']}/{st['wait_cap']}")
             else:
-                parts = []
-                if prev["open"] != now["open"]:
-                    parts.append(f"open seats {prev['open']}->{now['open']} ({st['tot']}/{st['cap']})")
-                if prev["wait_tot"] != now["wait_tot"]:
-                    parts.append(f"waitlist {prev['wait_tot']}->{now['wait_tot']} (of {st['wait_cap']})")
-                text = f"{hit['courseCode']}: " + ", ".join(parts)
+                text = f"{hit['courseCode']}: " + ", ".join(
+                    f"{TRACKED[k]} {prev[k]}->{now[k]}" for k in changed)
+                text += f" (now {st['tot']}/{st['cap']}, wl {st['wait_tot']}/{st['wait_cap']})"
             if not notify:
                 last[class_id] = now
                 continue
@@ -301,11 +315,65 @@ def check_all(config, env, state, notify=True):
     # Optional "I'm alive" message after every check. ntfy only: at one check every
     # 2 minutes this would blow past Gmail's daily sending limit.
     if notify and config.get("heartbeat") and env.get("NTFY_TOPIC"):
-        when = datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%-I:%M %p")
+        when = datetime.now(PACIFIC).strftime("%-I:%M %p")
         try:
             send_ntfy(env, f"Checked at {when}\n" + "\n".join(summary), title="Check ran", priority="low")
         except Exception as e:
             log(f"  heartbeat failed: {e}")
+    return stats
+
+
+# ---------- daily summary ----------
+
+def daily_due(config, state):
+    hour = config.get("daily_email_hour")
+    if hour is None:
+        return False
+    now = datetime.now(PACIFIC)
+    return now.hour >= hour and state.get("daily_sent") != now.date().isoformat()
+
+
+def send_daily(env, state, stats):
+    """Email today's enrolled/capacity/waitlist for each class, with change since the last summary."""
+    to = env.get("EMAIL_TO") or env.get("GMAIL_ADDRESS")
+    if not (to and env.get("GMAIL_ADDRESS") and env.get("GMAIL_APP_PASSWORD")):
+        log("daily summary skipped: Gmail settings missing")
+        return
+    if not stats:
+        log("daily summary skipped: no data this round")
+        return
+    before = state.get("daily_snapshot", {})
+
+    def delta(st, k):
+        old = before.get(st["id"], {}).get(k)
+        return f" ({st[k] - old:+d})" if old is not None and old != st[k] else ""
+
+    today = datetime.now(PACIFIC)
+    lines = [f"Class stats for {today:%a %b %-d}  (change since last summary in parentheses)", ""]
+    for st in stats:
+        lines += [
+            st["code"],
+            f"  Enrolled: {st['tot']}{delta(st, 'tot')} / {st['cap']}{delta(st, 'cap')} capacity"
+            f"  ->  {st['open']} open",
+            f"  Waitlist: {st['wait_tot']}{delta(st, 'wait_tot')} / {st['wait_cap']}{delta(st, 'wait_cap')}",
+        ]
+        if st["desc"].startswith("combined"):
+            lines.append(f"  ({st['desc']})")
+        lines.append("")
+    send_email(env, to, f"Daily class update - {today:%b %-d}", "\n".join(lines))
+    state["daily_sent"] = today.date().isoformat()
+    state["daily_snapshot"] = {st["id"]: {k: st[k] for k in TRACKED} for st in stats}
+    save_json(STATE_PATH, state)
+    log(f"daily summary emailed")
+
+
+def run_check(config, env, state, force_daily=False):
+    stats = check_all(config, env, state)
+    if force_daily or daily_due(config, state):
+        try:
+            send_daily(env, state, stats)
+        except Exception as e:
+            log(f"daily summary failed: {e}")
 
 
 def main():
@@ -328,9 +396,9 @@ def main():
         send_alert(env, "Test from your Stanford class notifier. Notifications are working!")
         log("Test notification sent")
         return
-    if "--check" in sys.argv:
-        # One check that can send texts
-        check_all(config, env, state)
+    if "--check" in sys.argv or "--daily" in sys.argv:
+        # One check that can send texts (and, with --daily, the daily email right now)
+        run_check(config, env, state, force_daily="--daily" in sys.argv)
         return
 
     # --watch-for MINUTES stops after that long (GitHub Actions jobs max out at 6 hours);
@@ -343,7 +411,7 @@ def main():
     log(f"Watching {', '.join(config['classes'])} for {config['term']} every {interval / 60:g} min")
     while stop_at is None or time.time() < stop_at:
         try:
-            check_all(config, env, state)
+            run_check(config, env, state)
         except Exception as e:
             log(f"check failed: {e}")
         time.sleep(interval)

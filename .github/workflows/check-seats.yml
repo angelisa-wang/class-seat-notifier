@@ -13,6 +13,10 @@ on:
         description: "Send a test text instead of checking seats"
         type: boolean
         default: false
+      send_daily:
+        description: "Email the daily class summary right now"
+        type: boolean
+        default: false
       chained:
         description: "(internal) started by the previous watcher"
         type: boolean
@@ -31,7 +35,7 @@ jobs:
     steps:
       - name: Skip if a watcher is already running
         id: guard
-        if: ${{ !inputs.chained && !inputs.test_sms }}
+        if: ${{ !inputs.chained && !inputs.test_sms && !inputs.send_daily }}
         run: |
           others=$(gh run list -R "$GITHUB_REPOSITORY" -w check-seats.yml -s in_progress \
             --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | length")
@@ -64,24 +68,36 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SMS_TO: ${{ secrets.SMS_TO }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python notifier.py --test-sms
 
-      - name: Watch seats
-        if: steps.guard.outputs.skip != 'true' && !inputs.test_sms
+      - name: Send daily summary now
+        if: inputs.send_daily
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           SMS_TO: ${{ secrets.SMS_TO }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+        run: python notifier.py --daily
+
+      - name: Watch seats
+        if: steps.guard.outputs.skip != 'true' && !inputs.test_sms && !inputs.send_daily
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          SMS_TO: ${{ secrets.SMS_TO }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
         run: python -u notifier.py --watch-for 340
 
       - name: Save state
-        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms
+        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms && !inputs.send_daily
         uses: actions/cache/save@v4
         with:
           path: state.json
           key: state-${{ github.run_id }}
 
       - name: Start the next watcher
-        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms && !cancelled()
+        if: always() && steps.guard.outputs.skip != 'true' && !inputs.test_sms && !inputs.send_daily && !cancelled()
         run: gh workflow run check-seats.yml -R "$GITHUB_REPOSITORY" --ref main -f chained=true
