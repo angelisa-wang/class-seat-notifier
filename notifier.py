@@ -299,6 +299,8 @@ def check_all(config, env, state, notify=True):
                 text = f"{hit['courseCode']}: " + ", ".join(
                     f"{TRACKED[k]} {prev[k]}->{now[k]}" for k in changed)
                 text += f" (now {st['tot']}/{st['cap']}, wl {st['wait_tot']}/{st['wait_cap']})"
+            # When the change was spotted, in case the message arrives late.
+            text += f" - seen {datetime.now(PACIFIC):%-I:%M %p %b %-d}"
             if not notify:
                 last[class_id] = now
                 continue
@@ -357,7 +359,8 @@ def send_daily(env, state, stats):
         return f" ({st[k] - old:+d})" if old is not None and old != st[k] else ""
 
     today = datetime.now(PACIFIC)
-    lines = [f"Class stats for {today:%a %b %-d}  (change since last summary in parentheses)", ""]
+    lines = [f"Class stats as of {today:%-I:%M %p, %a %b %-d} (Pacific)",
+             "Change since the last summary is in parentheses.", ""]
     for st in stats:
         lines += [
             st["code"],
