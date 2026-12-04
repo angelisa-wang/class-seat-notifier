@@ -52,8 +52,7 @@ GROUP_REFRESH_SECONDS = 60 * 60
 PACIFIC = ZoneInfo("America/Los_Angeles")
 
 # Numbers we alert on when they change, with how they're named in the alert.
-TRACKED = {"tot": "enrolled", "cap": "capacity", "open": "open seats",
-           "wait_tot": "waitlist", "wait_cap": "waitlist cap"}
+TRACKED = {"tot": "enrolled", "cap": "capacity", "open": "open seats", "wait_tot": "waitlist"}
 
 
 def log(msg):
@@ -310,6 +309,15 @@ def check_all(config, env, state, notify=True):
             except Exception as e:
                 # Leave the old value so we retry this text on the next check.
                 log(f"  -> FAILED to send text: {e}")
+
+    # Forget classes we no longer watch, but only after a round where every
+    # watched class came back, so a temporary failure doesn't wipe a record.
+    if notify and len(stats) == len(summary):
+        seen = {st["id"] for st in stats}
+        for k in ("last", "groups"):
+            for class_id in set(state.get(k, {})) - seen:
+                del state[k][class_id]
+        state.pop("combined", None)  # left over from an older version
     save_json(STATE_PATH, state)
 
     # Optional "I'm alive" message after every check. ntfy only: at one check every
